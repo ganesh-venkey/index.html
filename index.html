@@ -414,7 +414,7 @@
         </div>
       </div>
 
-      <div id="retail-showcase" class="crystal-panel rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
+      <div id="retail-showcase" class="crystal-panel rounded-3xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2">
           <button onclick="setRetailFilter('all')" id="filter-all" class="px-4 py-2 rounded-xl text-xs font-bold transition btn-orchid">
             All Retail Pieces
@@ -425,11 +425,6 @@
           <button onclick="setRetailFilter('both')" id="filter-both" class="px-4 py-2 rounded-xl text-xs font-bold transition btn-crystal-pill">
             DIY / Dual-Use Kits
           </button>
-        </div>
-
-        <div class="relative w-full sm:w-72">
-          <i data-lucide="search" class="w-4 h-4 text-[#8B628E] absolute left-3.5 top-1/2 -translate-y-1/2"></i>
-          <input id="retail-search" oninput="renderStorefront()" type="text" placeholder="Search pearl haram, jhumka..." class="crystal-input w-full pl-10 pr-4 py-2 rounded-xl text-xs font-medium" />
         </div>
       </div>
 
@@ -514,6 +509,10 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-2.5">
+            <button id="owner-alert-btn" onclick="enableOwnerLiveAlerts()" class="btn-crystal-pill px-3.5 py-2.5 rounded-2xl text-xs font-bold inline-flex items-center gap-1.5 text-[#8B628E]">
+              <i data-lucide="bell-ring" class="w-3.5 h-3.5"></i>
+              <span id="owner-alert-label">Enable Live Alerts</span>
+            </button>
             <button onclick="openProductModal()" class="btn-orchid px-4 py-2.5 rounded-2xl text-xs font-bold inline-flex items-center gap-2">
               <i data-lucide="plus-circle" class="w-4 h-4"></i> Create New SKU
             </button>
@@ -938,12 +937,13 @@
     }
 
     function handleTopSearchInput(value) {
-      const retailInput = document.getElementById('retail-search');
-      if (retailInput) retailInput.value = value;
       const isWholesaleOpen = !document.getElementById('view-wholesale')?.classList.contains('hidden');
       if (isWholesaleOpen) {
         renderWholesale(value);
       } else {
+        if (value.trim() && document.getElementById('view-storefront')?.classList.contains('hidden')) {
+          navigateTo('storefront');
+        }
         renderStorefront();
       }
     }
@@ -1159,6 +1159,7 @@
     let selectedPayment = 'UPI';
     let appliedPromo = null;
     let adminUnlocked = false;
+    let realtimeSubscribed = false;
     let pendingUploadDataUrl = '';
     let pendingUploadBlob = null;
     let lastReceiptText = '';
@@ -1177,6 +1178,56 @@
 
     function hideToast() {
       document.getElementById('crystal-toast').classList.add('hidden');
+    }
+
+    function playOwnerChime() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const now = ctx.currentTime;
+        [660, 880].forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, now + i * 0.14);
+          gain.gain.setValueAtTime(0.12, now + i * 0.14);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.14 + 0.35);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + i * 0.14);
+          osc.stop(now + i * 0.14 + 0.36);
+        });
+      } catch (e) {}
+    }
+
+    async function enableOwnerLiveAlerts() {
+      if (!adminUnlocked) return;
+      playOwnerChime();
+      if ('Notification' in window) {
+        const perm = await Notification.requestPermission();
+        const label = document.getElementById('owner-alert-label');
+        if (label) {
+          label.textContent = perm === 'granted' ? 'Alerts Active' : 'Chime Only';
+        }
+        showToast(
+          perm === 'granted'
+            ? 'Owner live order alerts enabled!'
+            : 'Audio chime active (allow browser notifications for popups).'
+        );
+      } else {
+        showToast('Owner audio chime enabled!');
+      }
+    }
+
+    function triggerOwnerOrderAlert(order) {
+      if (!adminUnlocked) return;
+      playOwnerChime();
+      const summary = `New ${order.tier.toUpperCase()} Order ${order.id} • ₹${order.total.toLocaleString()} (${order.paymentMethod}) — ${order.buyerName}`;
+      showToast(summary);
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification('Bubble Creation — New Order!', { body: summary });
+      }
     }
 
     function loadState() {
@@ -1236,10 +1287,19 @@
         renderWholesale();
         if (adminUnlocked) renderAdminView();
 
-        sb.channel('bubble-live-sync')
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => syncFromSupabase())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => syncFromSupabase())
-          .subscribe();
+        if (!realtimeSubscribed) {
+          realtimeSubscribed = true;
+          sb.channel('bubble-live-sync')
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => syncFromSupabase())
+            .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, (payload) => {
+              if (adminUnlocked && payload?.new) {
+                triggerOwnerOrderAlert(fromDbOrder(payload.new));
+              }
+              syncFromSupabase();
+            })
+            .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'orders' }, () => syncFromSupabase())
+            .subscribe();
+        }
       } catch (err) {
         console.warn('Supabase sync notice:', err.message);
       }
@@ -1312,7 +1372,7 @@
     }
 
     function renderStorefront() {
-      const query = (document.getElementById('retail-search')?.value || '').toLowerCase();
+      const query = (document.getElementById('top-search-input')?.value || '').trim().toLowerCase();
       const retailProducts = state.products.filter((p) => {
         const isRetailEligible = p.category === 'jewellery' || p.category === 'both';
         const matchesCat = retailFilter === 'all' || p.category === retailFilter;
@@ -1861,6 +1921,11 @@
       document.getElementById('erp-mode-badge').textContent = isSupabaseConfigured
         ? 'Cloud: Supabase Live'
         : 'Mode: Local Preview';
+
+      const alertLabel = document.getElementById('owner-alert-label');
+      if (alertLabel && 'Notification' in window && Notification.permission === 'granted') {
+        alertLabel.textContent = 'Alerts Active';
+      }
 
       renderErpKpis();
       renderErpInventory();
